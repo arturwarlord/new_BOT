@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-11-01T23:20:47.986366+00:00",
+  "generated_at": "2026-12-02T00:22:22.084848+00:00",
   "granularity": "4H",
   "days_requested": 1460,
   "initial_equity_usdt": 10000.0,
@@ -29,49 +29,51 @@
       "train_bars": 2190,
       "test_bars": 540,
       "warmup_bars": 600,
-      "fold_count": 5,
+      "fold_count": 6,
       "test_from": "2025-07-13T00:00:00+00:00",
-      "test_to": "2026-10-06T00:00:00+00:00",
+      "test_to": "2026-12-02T00:00:00+00:00",
       "same_selected_parameters_for_risk_comparison": true,
       "control": {
         "risk_pct": 0.01,
-        "return": 0.9594684092917376,
-        "cagr": 0.7253168525416633,
-        "max_drawdown": 0.12334826121857355,
-        "sharpe": 2.022465564604731,
-        "trades": 244,
-        "win_rate": 0.3729508196721312,
-        "profit_factor": 1.9507080276614306,
+        "return": 0.7906067942752173,
+        "cagr": 0.5208288699030819,
+        "max_drawdown": 0.1723196222833632,
+        "sharpe": 1.6363830729875883,
+        "trades": 277,
+        "win_rate": 0.35379061371841153,
+        "profit_factor": 1.6815681496339014,
         "positive_folds": 4,
-        "fold_count": 5,
+        "fold_count": 6,
         "fold_returns": [
-          0.11119157199700003,
-          -0.05733084249706788,
-          0.010231089461660181,
-          0.21591539207380883,
-          0.5228809135215076
+          0.11204869546069474,
+          -0.057300888746502854,
+          0.009949576381129033,
+          0.21587637766946877,
+          0.5234628001341051,
+          -0.08697565240689031
         ],
-        "equity_points": 2701
+        "equity_points": 3043
       },
       "v2": {
         "risk_pct": 0.005,
-        "return": 0.4201783597862707,
-        "cagr": 0.328988621876682,
-        "max_drawdown": 0.06265856343223093,
-        "sharpe": 2.0030220425670886,
-        "trades": 244,
-        "win_rate": 0.3729508196721312,
-        "profit_factor": 1.9556316881764269,
+        "return": 0.3586692130470992,
+        "cagr": 0.24680890201232075,
+        "max_drawdown": 0.0907477989344124,
+        "sharpe": 1.623400321636514,
+        "trades": 277,
+        "win_rate": 0.35379061371841153,
+        "profit_factor": 1.6828105172579642,
         "positive_folds": 4,
-        "fold_count": 5,
+        "fold_count": 6,
         "fold_returns": [
-          0.05607294569493049,
-          -0.028139887618869763,
-          0.006072596445984457,
-          0.1055241121399666,
-          0.24407819050004598
+          0.05648108906581517,
+          -0.02812420442915231,
+          0.005929137152826058,
+          0.1055058887569984,
+          0.24433177941840856,
+          -0.04373865701190571
         ],
-        "equity_points": 2701
+        "equity_points": 3043
       },
       "folds": [
         {
@@ -368,6 +370,66 @@
               "strategy": "tsmom",
               "params": {
                 "lookback": 42,
+                "atr_stop": 3.0,
+                "allow_short": true
+              }
+            }
+          }
+        },
+        {
+          "fold": 6,
+          "train_from": "2025-10-06T00:00:00+00:00",
+          "train_to_exclusive": "2026-10-06T00:00:00+00:00",
+          "test_from": "2026-10-06T00:00:00+00:00",
+          "test_to_exclusive": "2026-12-02T00:00:00+00:00",
+          "selected": {
+            "ARBUSDT": {
+              "strategy": "donchian",
+              "params": {
+                "entry_n": 20,
+                "exit_n": 10,
+                "atr_stop": 2.5,
+                "allow_short": true
+              }
+            },
+            "ENAUSDT": {
+              "strategy": "tsmom",
+              "params": {
+                "lookback": 42,
+                "atr_stop": 3.0,
+                "allow_short": true
+              }
+            },
+            "BTCUSDT": {
+              "strategy": "tsmom",
+              "params": {
+                "lookback": 252,
+                "atr_stop": 5.0,
+                "allow_short": true
+              }
+            },
+            "ETHUSDT": {
+              "strategy": "donchian",
+              "params": {
+                "entry_n": 100,
+                "exit_n": 10,
+                "atr_stop": 2.5,
+                "allow_short": true
+              }
+            },
+            "XLMUSDT": {
+              "strategy": "donchian",
+              "params": {
+                "entry_n": 55,
+                "exit_n": 10,
+                "atr_stop": 2.5,
+                "allow_short": false
+              }
+            },
+            "SUIUSDT": {
+              "strategy": "tsmom",
+              "params": {
+                "lookback": 126,
                 "atr_stop": 3.0,
                 "allow_short": true
               }
@@ -385,49 +447,51 @@
       "train_bars": 2190,
       "test_bars": 540,
       "warmup_bars": 600,
-      "fold_count": 5,
+      "fold_count": 6,
       "test_from": "2025-07-13T00:00:00+00:00",
-      "test_to": "2026-10-06T00:00:00+00:00",
+      "test_to": "2026-12-02T00:00:00+00:00",
       "same_selected_parameters_for_risk_comparison": true,
       "control": {
         "risk_pct": 0.01,
-        "return": 0.9096119162989735,
-        "cagr": 0.6896367126346594,
-        "max_drawdown": 0.12090250048930397,
-        "sharpe": 1.973695276493386,
-        "trades": 233,
-        "win_rate": 0.3776824034334764,
-        "profit_factor": 1.9407154622333518,
+        "return": 0.7414071090002676,
+        "cagr": 0.49063813165756054,
+        "max_drawdown": 0.1758786862099671,
+        "sharpe": 1.5841862549234285,
+        "trades": 254,
+        "win_rate": 0.3661417322834646,
+        "profit_factor": 1.6860050535459161,
         "positive_folds": 4,
-        "fold_count": 5,
+        "fold_count": 6,
         "fold_returns": [
-          0.1006148095511259,
-          -0.022050965535129752,
-          0.003978423556812327,
-          0.1748160003602699,
-          0.5041782663160037
+          0.10146398984685168,
+          -0.022089641299497753,
+          0.00628572822769824,
+          0.1747916358288113,
+          0.5047531481268537,
+          -0.09116813944194657
         ],
-        "equity_points": 2701
+        "equity_points": 3043
       },
       "v2": {
         "risk_pct": 0.005,
-        "return": 0.4014517695400468,
-        "cagr": 0.31476203137410375,
-        "max_drawdown": 0.06317203955952322,
-        "sharpe": 1.9545047492280152,
-        "trades": 233,
-        "win_rate": 0.3776824034334764,
-        "profit_factor": 1.9474154674663513,
+        "return": 0.33920676116969917,
+        "cagr": 0.23392930422606328,
+        "max_drawdown": 0.09270161129818368,
+        "sharpe": 1.571287975622216,
+        "trades": 254,
+        "win_rate": 0.3661417322834646,
+        "profit_factor": 1.6882906199707113,
         "positive_folds": 4,
-        "fold_count": 5,
+        "fold_count": 6,
         "fold_returns": [
-          0.051031939127159864,
-          -0.010201893269087603,
-          0.002955945249977665,
-          0.08637031770583592,
-          0.23639111532622858
+          0.051438185827232585,
+          -0.010221227989691828,
+          0.003990060791059902,
+          0.08635872042868509,
+          0.23664316885520287,
+          -0.045933424017909674
         ],
-        "equity_points": 2701
+        "equity_points": 3043
       },
       "folds": [
         {
@@ -569,9 +633,9 @@
             "ENAUSDT": {
               "strategy": "tsmom",
               "params": {
-                "lookback": 42,
+                "lookback": 126,
                 "atr_stop": 5.0,
-                "allow_short": true
+                "allow_short": false
               }
             },
             "BTCUSDT": {
@@ -724,6 +788,66 @@
               "strategy": "tsmom",
               "params": {
                 "lookback": 42,
+                "atr_stop": 3.0,
+                "allow_short": true
+              }
+            }
+          }
+        },
+        {
+          "fold": 6,
+          "train_from": "2025-10-06T00:00:00+00:00",
+          "train_to_exclusive": "2026-10-06T00:00:00+00:00",
+          "test_from": "2026-10-06T00:00:00+00:00",
+          "test_to_exclusive": "2026-12-02T00:00:00+00:00",
+          "selected": {
+            "ARBUSDT": {
+              "strategy": "donchian",
+              "params": {
+                "entry_n": 20,
+                "exit_n": 10,
+                "atr_stop": 2.5,
+                "allow_short": true
+              }
+            },
+            "ENAUSDT": {
+              "strategy": "tsmom",
+              "params": {
+                "lookback": 42,
+                "atr_stop": 3.0,
+                "allow_short": true
+              }
+            },
+            "BTCUSDT": {
+              "strategy": "tsmom",
+              "params": {
+                "lookback": 252,
+                "atr_stop": 5.0,
+                "allow_short": true
+              }
+            },
+            "ETHUSDT": {
+              "strategy": "donchian",
+              "params": {
+                "entry_n": 100,
+                "exit_n": 10,
+                "atr_stop": 2.5,
+                "allow_short": true
+              }
+            },
+            "XLMUSDT": {
+              "strategy": "donchian",
+              "params": {
+                "entry_n": 55,
+                "exit_n": 10,
+                "atr_stop": 2.5,
+                "allow_short": false
+              }
+            },
+            "SUIUSDT": {
+              "strategy": "tsmom",
+              "params": {
+                "lookback": 126,
                 "atr_stop": 3.0,
                 "allow_short": true
               }
@@ -741,49 +865,51 @@
       "train_bars": 2190,
       "test_bars": 540,
       "warmup_bars": 600,
-      "fold_count": 5,
+      "fold_count": 6,
       "test_from": "2025-07-13T00:00:00+00:00",
-      "test_to": "2026-10-06T00:00:00+00:00",
+      "test_to": "2026-12-02T00:00:00+00:00",
       "same_selected_parameters_for_risk_comparison": true,
       "control": {
         "risk_pct": 0.01,
-        "return": 0.8634446095746195,
-        "cagr": 0.656439318897327,
-        "max_drawdown": 0.12398744620212684,
-        "sharpe": 1.9341731839791143,
-        "trades": 215,
-        "win_rate": 0.39069767441860465,
-        "profit_factor": 1.964547755097899,
+        "return": 0.6873180366375009,
+        "cagr": 0.4571696849247522,
+        "max_drawdown": 0.1794317855144865,
+        "sharpe": 1.5210123997847547,
+        "trades": 248,
+        "win_rate": 0.3629032258064516,
+        "profit_factor": 1.6558946400839891,
         "positive_folds": 5,
-        "fold_count": 5,
+        "fold_count": 6,
         "fold_returns": [
-          0.09013556956784585,
-          0.0018515898307056577,
-          0.0010665272239021029,
-          0.16541504892781367,
-          0.4624769305082117
+          0.09097687795780285,
+          0.0018678579806095108,
+          0.0008680424012086352,
+          0.16539090315094152,
+          0.4629947242907402,
+          -0.09535173909555639
         ],
-        "equity_points": 2701
+        "equity_points": 3043
       },
       "v2": {
         "risk_pct": 0.005,
-        "return": 0.38366003248661174,
-        "cagr": 0.30121229797304006,
-        "max_drawdown": 0.0637875783262077,
-        "sharpe": 1.9151578640313922,
-        "trades": 215,
-        "win_rate": 0.39069767441860465,
-        "profit_factor": 1.9727357487582373,
+        "return": 0.31768616828023677,
+        "cagr": 0.21962644545523702,
+        "max_drawdown": 0.09465697657217359,
+        "sharpe": 1.508991534786049,
+        "trades": 248,
+        "win_rate": 0.3629032258064516,
+        "profit_factor": 1.6588866323563518,
         "positive_folds": 5,
-        "fold_count": 5,
+        "fold_count": 6,
         "fold_returns": [
-          0.04601425313193297,
-          0.0016771568900753042,
-          0.001387718330253973,
-          0.0820112371189714,
-          0.21879311563197712
+          0.04641861169851813,
+          0.0016855266960857929,
+          0.001285381861730217,
+          0.08199969178726207,
+          0.21902364554329212,
+          -0.04812923071279929
         ],
-        "equity_points": 2701
+        "equity_points": 3043
       },
       "folds": [
         {
@@ -1080,6 +1206,66 @@
               "strategy": "tsmom",
               "params": {
                 "lookback": 42,
+                "atr_stop": 3.0,
+                "allow_short": true
+              }
+            }
+          }
+        },
+        {
+          "fold": 6,
+          "train_from": "2025-10-06T00:00:00+00:00",
+          "train_to_exclusive": "2026-10-06T00:00:00+00:00",
+          "test_from": "2026-10-06T00:00:00+00:00",
+          "test_to_exclusive": "2026-12-02T00:00:00+00:00",
+          "selected": {
+            "ARBUSDT": {
+              "strategy": "donchian",
+              "params": {
+                "entry_n": 20,
+                "exit_n": 10,
+                "atr_stop": 2.5,
+                "allow_short": true
+              }
+            },
+            "ENAUSDT": {
+              "strategy": "tsmom",
+              "params": {
+                "lookback": 42,
+                "atr_stop": 3.0,
+                "allow_short": true
+              }
+            },
+            "BTCUSDT": {
+              "strategy": "tsmom",
+              "params": {
+                "lookback": 252,
+                "atr_stop": 5.0,
+                "allow_short": true
+              }
+            },
+            "ETHUSDT": {
+              "strategy": "donchian",
+              "params": {
+                "entry_n": 100,
+                "exit_n": 10,
+                "atr_stop": 2.5,
+                "allow_short": true
+              }
+            },
+            "XLMUSDT": {
+              "strategy": "donchian",
+              "params": {
+                "entry_n": 55,
+                "exit_n": 10,
+                "atr_stop": 2.5,
+                "allow_short": false
+              }
+            },
+            "SUIUSDT": {
+              "strategy": "tsmom",
+              "params": {
+                "lookback": 126,
                 "atr_stop": 3.0,
                 "allow_short": true
               }
