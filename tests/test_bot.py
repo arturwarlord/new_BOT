@@ -381,6 +381,17 @@ class BitgetBrokerTests(unittest.TestCase):
         self.assertEqual(ctx.exception.symbol, "BTCUSDT")
         self.assertTrue(ctx.exception.client_oid.startswith("nb-"))
 
+    def test_ambiguous_close_transport_failure_requires_manual_reconciliation(self):
+        position = Pos(1, 0.01, 60000, 59000)
+        with mock.patch.dict(os.environ, self.ENV, clear=True):
+            b = BitgetBroker(demo=True)
+        with mock.patch.object(b, "position", return_value=position), \
+                mock.patch.object(b, "_request", side_effect=TimeoutError("read timed out")):
+            with self.assertRaises(BitgetUncertainOrderError) as ctx:
+                b.close("BTCUSDT", 60000, "signal")
+        self.assertEqual(ctx.exception.symbol, "BTCUSDT")
+        self.assertTrue(ctx.exception.client_oid.startswith("nb-"))
+
     def test_server_error_during_entry_submission_is_ambiguous(self):
         with mock.patch.dict(os.environ, self.ENV, clear=True):
             b = BitgetBroker(demo=True)
