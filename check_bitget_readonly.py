@@ -87,14 +87,14 @@ def check_connection(
     emit: Callable[[str], None] = print,
     symbols: Iterable[str] = ("BTCUSDT",),
 ) -> int:
-    """Check only authenticated GET endpoints; return a process exit code."""
+    """Check account modes, positions and pending orders using authenticated GET requests only."""
     symbols = tuple(dict.fromkeys(str(symbol).upper() for symbol in symbols))
     if not symbols:
         emit("FAIL: no managed futures symbols were supplied.")
         return 2
 
     try:
-        # Calls GET /api/v2/mix/account/accounts. Do not print the returned balance.
+        # GET /api/v2/mix/account/accounts. Do not print the returned balance.
         broker.equity()
     except Exception as exc:
         emit(_safe_failure("futures account read", exc))
@@ -102,49 +102,82 @@ def check_connection(
 
     emit("PASS: authenticated futures account read (balance hidden).")
 
+    margin_ok = True
+    position_mode_ok = True
     try:
-        # Verify the same Classic account mode expected by BitgetBroker before any order.
+        # Verify the Classic account settings expected by the trading adapter.
         for symbol in symbols:
             settings = broker.account_settings(symbol)
-            if settings.get("marginMode") != _EXPECTED_MARGIN_MODE:
-                emit(
-                    "FAIL: futures account settings are incompatible with this bot. "
-                    "Expected cross margin for every managed market."
-                )
-                return 1
-            if settings.get("posMode") != _EXPECTED_POSITION_MODE:
-                emit(
-                    "FAIL: futures account settings are incompatible with this bot. "
-                    "Expected one-way position mode for every managed market."
-                )
-                return 1
+            margin_ok = margin_ok and settings.get("marginMode") == _EXPECTED_MARGIN_MODE
+            position_mode_ok = (
+                position_mode_ok
+                and settings.get("posMode") == _EXPECTED_POSITION_MODE
+            )
     except Exception as exc:
         emit(_safe_failure("futures account mode read", exc))
         return 1
 
-    emit(
-        f"PASS: cross margin and one-way mode confirmed for {len(symbols)} managed markets."
-    )
-
     try:
-        # GET /api/v2/mix/position/all-position; do not print position details.
-        open_managed_positions = sum(
-            broker.position(symbol) is not None for symbol in symbols
-        )
+        # These queries cover the whole USDT-Futures product type, not only bot symbols.
+        open_positions = broker.open_positions()
+        pending_orders = broker.pending_orders()
+        pending_triggers = broker.pending_trigger_orders()
     except Exception as exc:
-        emit(_safe_failure("futures positions read", exc))
+        emit(_safe_failure("open positions and pending orders read", exc))
         return 1
 
-    if open_managed_positions:
+    compatible = True
+    if margin_ok:
+        emit("PASS: cross margin confirmed for all bot-managed markets.")
+    else:
+        emit("FAIL: one or more managed markets are not in cross margin mode.")
+        compatible = False
+
+    if position_mode_ok:
+        emit("PASS: one-way position mode confirmed for all bot-managed markets.")
+    else:
+        emit("FAIL: Bitget reports hedge mode; this bot requires one-way position mode.")
+        compatible = False
+
+    position_count = len(open_positions)
+    order_count = len(pending_orders)
+    trigger_count = len(pending_triggers)
+
+    if position_count == 0:
+        emit("PASS: no open positions in the USDT-Futures account.")
+    else:
         emit(
-            "FAIL: existing positions were found in one or more bot-managed markets. "
-            "Reconcile them before starting the bot; no position details are printed."
+            f"FAIL: {position_count} open futures position(s) exist. "
+            "They must be reconciled before changing position mode."
         )
-        return 1
+        compatible = False
 
-    emit("PASS: no existing positions in the bot-managed markets.")
-    emit("PASS: read-only preflight completed; no orders or account settings were changed.")
-    return 0
+    if order_count == 0:
+        emit("PASS: no pending regular futures orders.")
+    else:
+        suffix = "+" if order_count >= 100 else ""
+        emit(
+            f"FAIL: {order_count}{suffix} pending regular futures order(s) exist. "
+            "They must be reconciled before changing position mode."
+        )
+        compatible = False
+
+    if trigger_count == 0:
+        emit("PASS: no pending futures TP/SL or trigger orders.")
+    else:
+        suffix = "+" if trigger_count >= 100 else ""
+        emit(
+            f"FAIL: {trigger_count}{suffix} pending futures TP/SL or trigger order(s) exist. "
+            "They must be reconciled before changing position mode."
+        )
+        compatible = False
+
+    if compatible:
+        emit("PASS: read-only account preflight completed; no orders or account settings were changed.")
+        return 0
+
+    emit("BLOCKED: no account settings were changed and no orders were sent.")
+    return 1
 
 
 def main() -> int:
