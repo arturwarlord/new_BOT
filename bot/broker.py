@@ -237,6 +237,24 @@ class BitgetBroker(Broker):
             raise BitgetError(f"unexpected account settings response for {symbol}")
         return data
 
+    def open_positions(self) -> Dict[str, Pos]:
+        """Read all open USDT futures positions without exposing them to the caller's logs."""
+        return self._all_positions()
+
+    def pending_orders(self) -> list[dict]:
+        """Read regular pending futures orders for the configured product type."""
+        data = self._request("GET", "/api/v2/mix/order/orders-pending", {
+            "productType": self.product_type, "limit": "100"})
+        rows = data.get("entrustedList", []) if isinstance(data, dict) else []
+        return rows if isinstance(rows, list) else []
+
+    def pending_trigger_orders(self) -> list[dict]:
+        """Read all pending futures TP/SL and trigger orders for the product type."""
+        data = self._request("GET", "/api/v2/mix/order/orders-plan-pending", {
+            "planType": "profit_loss", "productType": self.product_type, "limit": "100"})
+        rows = data.get("entrustedList", []) if isinstance(data, dict) else []
+        return rows if isinstance(rows, list) else []
+
     def _all_positions(self) -> Dict[str, Pos]:
         if self._positions is None:
             rows = self._request("GET", "/api/v2/mix/position/all-position",
