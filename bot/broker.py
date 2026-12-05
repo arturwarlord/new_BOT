@@ -280,8 +280,15 @@ class BitgetBroker(Broker):
                 "marginCoin": self.margin_coin, "size": str(qty), "side": "buy" if side == 1 else "sell",
                 "orderType": "market", "clientOid": client_oid,
                 "presetStopLossPrice": self._price(symbol, stop)})
-        except BitgetError:
-            # An explicit Bitget API rejection is a known failure, not an ambiguous fill.
+        except BitgetError as exc:
+            # An HTTP 5xx may be returned after the exchange accepted the order.
+            # Only a normal Bitget API rejection is safe to treat as a known failure.
+            if "HTTP 5" in str(exc):
+                raise BitgetUncertainOrderError(
+                    symbol, client_oid,
+                    f"{symbol}: exchange returned a server error while submitting entry "
+                    f"(clientOid={client_oid}); outcome is unknown, reconcile before restart"
+                ) from exc
             raise
         except Exception as exc:
             # A timeout/transport/response error can happen after the exchange accepted the order.
