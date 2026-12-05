@@ -25,9 +25,9 @@ _EXPECTED_POSITION_MODE = "one_way_mode"
 def _safe_failure(stage: str, exc: Exception) -> str:
     """Return a redacted diagnostic; never echo raw exchange responses."""
     message = str(exc).lower()
-    status_match = re.search(r"HTTP\\s+(\\d{3})", str(exc), flags=re.IGNORECASE)
+    status_match = re.search(r"HTTP\s+(\d{3})", str(exc), flags=re.IGNORECASE)
     code_match = re.search(
-        r"""['"]code['"]\\s*:\\s*['"]([^'"]+)['"]""",
+        r"""['"]code['"]\s*:\s*['"]([^'"]+)['"]""",
         str(exc),
         flags=re.IGNORECASE,
     )
