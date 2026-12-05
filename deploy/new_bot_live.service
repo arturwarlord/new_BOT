@@ -1,0 +1,40 @@
+# Dedicated live-trading service for a static-IP VPS.
+# Install after creating the restricted "bot" user and cloning the repository to /opt/new_BOT.
+# Store the dedicated Bitget trade key locally in /etc/new_bot-live.env (root:root, mode 0600).
+# Never put the write-enabled key in GitHub Actions Secrets or commit it to the repository.
+#
+# Prepare writable directories once:
+#   sudo install -d -o bot -g bot -m 0700 /opt/new_BOT/state /opt/new_BOT/logs /opt/new_BOT/data
+#   sudo install -o root -g root -m 0600 /dev/null /etc/new_bot-live.env
+#
+# Enable only after Bitget is configured to cross margin + one-way mode and the live
+# read-only startup preflight passes:
+#   sudo cp deploy/new_bot_live.service /etc/systemd/system/new_bot_live.service
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now new_bot_live
+#
+[Unit]
+Description=new_BOT Bitget live futures trader
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=bot
+Group=bot
+WorkingDirectory=/opt/new_BOT
+EnvironmentFile=/etc/new_bot-live.env
+Environment=PYTHONUNBUFFERED=1
+UMask=0077
+ExecStart=/usr/bin/python3 /opt/new_BOT/trade.py --mode live --loop --i-understand-the-risk
+Restart=on-failure
+RestartSec=30
+RestartPreventExitStatus=3 4
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/new_BOT/state /opt/new_BOT/logs /opt/new_BOT/data
+
+[Install]
+WantedBy=multi-user.target
