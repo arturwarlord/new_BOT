@@ -152,6 +152,15 @@ class BitgetError(RuntimeError):
     pass
 
 
+class BitgetUncertainOrderError(BitgetError):
+    """An order may exist at the exchange; automatic retries must stop until reconciled."""
+
+    def __init__(self, symbol: str, client_oid: str, message: str):
+        super().__init__(message)
+        self.symbol = symbol
+        self.client_oid = client_oid
+
+
 class BitgetBroker(Broker):
     """Bitget USDT-M futures, one-way position mode, cross margin.
 
@@ -265,11 +274,22 @@ class BitgetBroker(Broker):
         if side not in (-1, 1) or qty <= 0 or price <= 0 or stop <= 0:
             raise BitgetError(f"invalid entry parameters for {symbol}")
         client_oid = f"nb-{uuid.uuid4().hex[:24]}"
-        result = self._request("POST", "/api/v2/mix/order/place-order", body={
-            "symbol": symbol, "productType": self.product_type, "marginMode": self.margin_mode,
-            "marginCoin": self.margin_coin, "size": str(qty), "side": "buy" if side == 1 else "sell",
-            "orderType": "market", "clientOid": client_oid,
-            "presetStopLossPrice": self._price(symbol, stop)})
+        try:
+            result = self._request("POST", "/api/v2/mix/order/place-order", body={
+                "symbol": symbol, "productType": self.product_type, "marginMode": self.margin_mode,
+                "marginCoin": self.margin_coin, "size": str(qty), "side": "buy" if side == 1 else "sell",
+                "orderType": "market", "clientOid": client_oid,
+                "presetStopLossPrice": self._price(symbol, stop)})
+        except BitgetError:
+            # An explicit Bitget API rejection is a known failure, not an ambiguous fill.
+            raise
+        except Exception as exc:
+            # A timeout/transport/response error can happen after the exchange accepted the order.
+            raise BitgetUncertainOrderError(
+                symbol, client_oid,
+                f"{symbol}: entry submission outcome is unknown (clientOid={client_oid}); "
+                "reconcile the exchange before restarting the trader"
+            ) from exc
         self._positions = None
         position = None
         for attempt in range(4):
@@ -281,20 +301,29 @@ class BitgetBroker(Broker):
                 self._positions = None
         if position is None:
             order_id = (result or {}).get("orderId", "unknown")
-            raise BitgetError(
+            raise BitgetUncertainOrderError(
+                symbol, client_oid,
                 f"{symbol}: entry request accepted (orderId={order_id}, clientOid={client_oid}) "
-                "but the position is not yet visible; reconcile the exchange before retrying"
+                "but the position is not yet visible; reconcile the exchange before restarting the trader"
             )
 
         # A market entry is not considered complete until an exchange-side stop is visible.
-        stops = self._pending_position_stops(symbol)
-        if not stops and position.stop is None:
-            self.set_stop(symbol, stop)
+        try:
             stops = self._pending_position_stops(symbol)
+            if not stops and position.stop is None:
+                self.set_stop(symbol, stop)
+                stops = self._pending_position_stops(symbol)
+        except Exception as exc:
+            raise BitgetUncertainOrderError(
+                symbol, client_oid,
+                f"{symbol}: position is open but protective-stop status could not be verified; "
+                f"clientOid={client_oid}. Reconcile the position and stop manually before restart"
+            ) from exc
         if not stops and position.stop is None:
-            raise BitgetError(
+            raise BitgetUncertainOrderError(
+                symbol, client_oid,
                 f"{symbol}: position exists but no exchange-side stop is confirmed; "
-                "manual/demo reconciliation is required before further entries"
+                "manual reconciliation is required before restart"
             )
         return position
 
