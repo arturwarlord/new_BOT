@@ -152,6 +152,15 @@ class BitgetError(RuntimeError):
     pass
 
 
+class BitgetUncertainOrderError(BitgetError):
+    """An order may exist at the exchange; automatic retries must stop until reconciled."""
+
+    def __init__(self, symbol: str, client_oid: str, message: str):
+        super().__init__(message)
+        self.symbol = symbol
+        self.client_oid = client_oid
+
+
 class BitgetBroker(Broker):
     """Bitget USDT-M futures, one-way position mode, cross margin.
 
@@ -230,30 +239,68 @@ class BitgetBroker(Broker):
         raise BitgetError(f"no {self.margin_coin} futures account")
 
     def account_settings(self, symbol: str) -> dict:
-        """Read the futures account settings for a symbol; this method never changes them."""
+        """Read futures account settings; does not modify account configuration."""
         data = self._request("GET", "/api/v2/mix/account/account", {
             "symbol": symbol, "productType": self.product_type, "marginCoin": self.margin_coin})
         if not isinstance(data, dict):
-            raise BitgetError(f"unexpected account settings response for {symbol}")
+            raise BitgetError("Bitget returned an unexpected account-settings response")
         return data
 
     def open_positions(self) -> Dict[str, Pos]:
-        """Read all open USDT futures positions without exposing them to the caller's logs."""
+        """Read every open position in this USDT-Futures product type."""
         return self._all_positions()
 
     def pending_orders(self) -> list[dict]:
-        """Read regular pending futures orders for the configured product type."""
+        """Read pending regular orders for the configured product type."""
         data = self._request("GET", "/api/v2/mix/order/orders-pending", {
             "productType": self.product_type, "limit": "100"})
         rows = data.get("entrustedList", []) if isinstance(data, dict) else []
         return rows if isinstance(rows, list) else []
 
     def pending_trigger_orders(self) -> list[dict]:
-        """Read all pending futures TP/SL and trigger orders for the product type."""
+        """Read pending futures TP/SL and trigger orders for the product type."""
         data = self._request("GET", "/api/v2/mix/order/orders-plan-pending", {
             "planType": "profit_loss", "productType": self.product_type, "limit": "100"})
         rows = data.get("entrustedList", []) if isinstance(data, dict) else []
         return rows if isinstance(rows, list) else []
+
+    def assert_live_ready(self, symbols) -> None:
+        """Fail closed before live mode unless account mode and the whole product are clean."""
+        symbols = tuple(dict.fromkeys(str(s).upper() for s in symbols))
+        if not symbols:
+            raise BitgetError("live start blocked: portfolio has no futures markets")
+        try:
+            for symbol in symbols:
+                settings = self.account_settings(symbol)
+                if settings.get("marginMode") != "crossed":
+                    raise BitgetError(
+                        f"live start blocked: {symbol} is not in cross margin mode"
+                    )
+                if settings.get("posMode") != "one_way_mode":
+                    raise BitgetError(
+                        "live start blocked: Bitget must be in one-way position mode"
+                    )
+
+            if self.open_positions():
+                raise BitgetError(
+                    "live start blocked: open USDT-Futures positions must be reconciled first"
+                )
+            if self.pending_orders():
+                raise BitgetError(
+                    "live start blocked: pending USDT-Futures orders must be reconciled first"
+                )
+            if self.pending_trigger_orders():
+                raise BitgetError(
+                    "live start blocked: pending USDT-Futures TP/SL or trigger orders "
+                    "must be reconciled first"
+                )
+        except BitgetError:
+            raise
+        except Exception as exc:
+            raise BitgetError(
+                "live start blocked: Bitget account readiness could not be verified; "
+                "no trading request was sent"
+            ) from exc
 
     def _all_positions(self) -> Dict[str, Pos]:
         if self._positions is None:
@@ -274,48 +321,197 @@ class BitgetBroker(Broker):
         return self._all_positions().get(symbol)
 
     def prepare(self, symbol, leverage):
-        try:
-            self._request("POST", "/api/v2/mix/account/set-leverage", body={
-                "symbol": symbol, "productType": self.product_type, "marginCoin": self.margin_coin,
-                "leverage": str(int(max(1, leverage)))})
-        except BitgetError as e:
-            log.warning("set-leverage %s: %s", symbol, e)
+        # Fail closed: never place an order if the exchange rejected the requested leverage.
+        self._request("POST", "/api/v2/mix/account/set-leverage", body={
+            "symbol": symbol, "productType": self.product_type, "marginCoin": self.margin_coin,
+            "leverage": str(int(max(1, leverage)))})
+
+    def _pending_position_stops(self, symbol):
+        data = self._request("GET", "/api/v2/mix/order/orders-plan-pending", {
+            "planType": "profit_loss", "productType": self.product_type,
+            "symbol": symbol, "limit": "100"})
+        rows = (data or {}).get("entrustedList", []) if isinstance(data, dict) else []
+        return [r for r in rows if r.get("symbol") == symbol
+                and r.get("planType") == "pos_loss" and r.get("planStatus") == "live"]
 
     def open(self, symbol, side, qty, price, stop, entry_ts=None):
-        self._request("POST", "/api/v2/mix/order/place-order", body={
-            "symbol": symbol, "productType": self.product_type, "marginMode": self.margin_mode,
-            "marginCoin": self.margin_coin, "size": str(qty), "side": "buy" if side == 1 else "sell",
-            "orderType": "market", "clientOid": f"nb-{uuid.uuid4().hex[:24]}",
-            "presetStopLossPrice": self._price(symbol, stop)})
+        if side not in (-1, 1) or qty <= 0 or price <= 0 or stop <= 0:
+            raise BitgetError(f"invalid entry parameters for {symbol}")
+        client_oid = f"nb-{uuid.uuid4().hex[:24]}"
+        try:
+            result = self._request("POST", "/api/v2/mix/order/place-order", body={
+                "symbol": symbol, "productType": self.product_type, "marginMode": self.margin_mode,
+                "marginCoin": self.margin_coin, "size": str(qty), "side": "buy" if side == 1 else "sell",
+                "orderType": "market", "clientOid": client_oid,
+                "presetStopLossPrice": self._price(symbol, stop)})
+        except BitgetError as exc:
+            # An HTTP 5xx may be returned after the exchange accepted the order.
+            # Only a normal Bitget API rejection is safe to treat as a known failure.
+            if "HTTP 5" in str(exc):
+                raise BitgetUncertainOrderError(
+                    symbol, client_oid,
+                    f"{symbol}: exchange returned a server error while submitting entry "
+                    f"(clientOid={client_oid}); outcome is unknown, reconcile before restart"
+                ) from exc
+            raise
+        except Exception as exc:
+            # A timeout/transport/response error can happen after the exchange accepted the order.
+            raise BitgetUncertainOrderError(
+                symbol, client_oid,
+                f"{symbol}: entry submission outcome is unknown (clientOid={client_oid}); "
+                "reconcile the exchange before restarting the trader"
+            ) from exc
         self._positions = None
-        return self.position(symbol)
+        position = None
+        for attempt in range(4):
+            position = self.position(symbol)
+            if position is not None:
+                break
+            if attempt < 3:
+                time.sleep(0.25)
+                self._positions = None
+        if position is None:
+            order_id = (result or {}).get("orderId", "unknown")
+            raise BitgetUncertainOrderError(
+                symbol, client_oid,
+                f"{symbol}: entry request accepted (orderId={order_id}, clientOid={client_oid}) "
+                "but the position is not yet visible; reconcile the exchange before restarting the trader"
+            )
+
+        # A market entry is not considered complete until an exchange-side stop is visible.
+        try:
+            stops = self._pending_position_stops(symbol)
+            if not stops and position.stop is None:
+                self.set_stop(symbol, stop)
+                stops = self._pending_position_stops(symbol)
+        except Exception as exc:
+            raise BitgetUncertainOrderError(
+                symbol, client_oid,
+                f"{symbol}: position is open but protective-stop status could not be verified; "
+                f"clientOid={client_oid}. Reconcile the position and stop manually before restart"
+            ) from exc
+        if not stops and position.stop is None:
+            raise BitgetUncertainOrderError(
+                symbol, client_oid,
+                f"{symbol}: position exists but no exchange-side stop is confirmed; "
+                "manual reconciliation is required before restart"
+            )
+        return position
 
     def close(self, symbol, price, reason=""):
         p = self.position(symbol)
         if p is None:
             return
-        self._cancel_stops(symbol)
-        self._request("POST", "/api/v2/mix/order/place-order", body={
-            "symbol": symbol, "productType": self.product_type, "marginMode": self.margin_mode,
-            "marginCoin": self.margin_coin, "size": str(p.qty), "side": "sell" if p.side == 1 else "buy",
-            "orderType": "market", "reduceOnly": "YES", "clientOid": f"nb-{uuid.uuid4().hex[:24]}"})
-        self._positions = None
+        # Keep the protective stop active until the reduce-only close is confirmed flat.
+        client_oid = f"nb-{uuid.uuid4().hex[:24]}"
+        try:
+            self._request("POST", "/api/v2/mix/order/place-order", body={
+                "symbol": symbol, "productType": self.product_type, "marginMode": self.margin_mode,
+                "marginCoin": self.margin_coin, "size": str(p.qty), "side": "sell" if p.side == 1 else "buy",
+                "orderType": "market", "reduceOnly": "YES", "clientOid": client_oid})
+        except BitgetError as exc:
+            if "HTTP 5" in str(exc):
+                raise BitgetUncertainOrderError(
+                    symbol, client_oid,
+                    f"{symbol}: close submission returned a server error (clientOid={client_oid}); "
+                    "reconcile the close and remaining position before restart"
+                ) from exc
+            raise
+        except Exception as exc:
+            raise BitgetUncertainOrderError(
+                symbol, client_oid,
+                f"{symbol}: close submission outcome is unknown (clientOid={client_oid}); "
+                "reconcile the close and remaining position before restart"
+            ) from exc
+
+        for attempt in range(4):
+            self._positions = None
+            if self.position(symbol) is None:
+                try:
+                    self._cancel_stops(symbol)
+                except BitgetError as exc:
+                    raise BitgetUncertainOrderError(
+                        symbol, client_oid,
+                        f"{symbol}: position is flat but protective-stop cleanup failed; "
+                        f"clientOid={client_oid}. Verify no stale position stop remains before restart"
+                    ) from exc
+                return
+            if attempt < 3:
+                time.sleep(0.25)
+        raise BitgetUncertainOrderError(
+            symbol, client_oid,
+            f"{symbol}: reduce-only close was submitted but the position is still open "
+            f"(clientOid={client_oid}); the existing protective stop was deliberately left active"
+        )
 
     def _cancel_stops(self, symbol):
-        try:
-            self._request("POST", "/api/v2/mix/order/cancel-plan-order", body={
-                "symbol": symbol, "productType": self.product_type, "marginCoin": self.margin_coin,
-                "planType": "pos_loss"})
-        except BitgetError as e:
-            log.info("cancel pos_loss %s: %s", symbol, e)
+        result = self._request("POST", "/api/v2/mix/order/cancel-plan-order", body={
+            "symbol": symbol, "productType": self.product_type, "marginCoin": self.margin_coin,
+            "planType": "pos_loss"})
+        failures = (result or {}).get("failureList", []) if isinstance(result, dict) else []
+        if failures:
+            raise BitgetError(f"failed to cancel one or more {symbol} position stops: {failures}")
 
     def set_stop(self, symbol, stop):
         p = self.position(symbol)
         if p is None:
             return
-        self._cancel_stops(symbol)
-        self._request("POST", "/api/v2/mix/order/place-tpsl-order", body={
-            "symbol": symbol, "productType": self.product_type, "marginCoin": self.margin_coin,
-            "planType": "pos_loss", "triggerPrice": self._price(symbol, stop), "triggerType": "mark_price",
-            "holdSide": "buy" if p.side == 1 else "sell"})
+        if stop <= 0:
+            raise BitgetError(f"invalid stop price for {symbol}: {stop}")
+
+        # Amend an existing position stop in place. Never cancel the only live stop before
+        # the replacement is accepted; a failed amendment leaves the old stop on the book.
+        existing = self._pending_position_stops(symbol)
+        if existing:
+            parsed = [(r, float(r.get("triggerPrice") or 0)) for r in existing]
+            primary, current = (max(parsed, key=lambda x: x[1]) if p.side == 1
+                                else min(parsed, key=lambda x: x[1]))
+            effective = max(stop, current) if p.side == 1 else min(stop, current)
+            order_ref = ({"orderId": primary["orderId"]} if primary.get("orderId")
+                         else {"clientOid": primary["clientOid"]})
+            self._request("POST", "/api/v2/mix/order/modify-tpsl-order", body={
+                "symbol": symbol, "productType": self.product_type, "marginCoin": self.margin_coin,
+                **order_ref, "size": "", "triggerPrice": self._price(symbol, effective),
+                "triggerType": "mark_price", "executePrice": "0"})
+            primary_id = primary.get("orderId")
+            duplicate_ids = [
+                ({"orderId": r["orderId"]} if r.get("orderId") else {"clientOid": r["clientOid"]})
+                for r, _ in parsed if r is not primary
+                and (r.get("orderId") or r.get("clientOid"))
+            ]
+            if duplicate_ids:
+                self._request("POST", "/api/v2/mix/order/cancel-plan-order", body={
+                    "orderIdList": duplicate_ids, "symbol": symbol, "productType": self.product_type,
+                    "marginCoin": self.margin_coin, "planType": "pos_loss"})
+        else:
+            stop_client_oid = f"nb-{uuid.uuid4().hex[:24]}"
+            try:
+                self._request("POST", "/api/v2/mix/order/place-tpsl-order", body={
+                    "symbol": symbol, "productType": self.product_type, "marginCoin": self.margin_coin,
+                    "planType": "pos_loss", "triggerPrice": self._price(symbol, stop), "triggerType": "mark_price",
+                    "holdSide": "buy" if p.side == 1 else "sell", "clientOid": stop_client_oid})
+                confirmed = []
+                for attempt in range(4):
+                    confirmed = self._pending_position_stops(symbol)
+                    if any(r.get("clientOid") == stop_client_oid for r in confirmed):
+                        break
+                    if confirmed:
+                        # The exchange may normalize or replace the custom ID; a live stop confirms protection.
+                        break
+                    if attempt < 3:
+                        time.sleep(0.25)
+                if not confirmed:
+                    raise BitgetUncertainOrderError(
+                        symbol, stop_client_oid,
+                        f"{symbol}: position stop placement was accepted but no live stop is visible "
+                        f"(clientOid={stop_client_oid}); reconcile before restart"
+                    )
+            except BitgetUncertainOrderError:
+                raise
+            except Exception as exc:
+                raise BitgetUncertainOrderError(
+                    symbol, stop_client_oid,
+                    f"{symbol}: position stop could not be confirmed (clientOid={stop_client_oid}); "
+                    "reconcile the position and stop before restart"
+                ) from exc
         self._positions = None

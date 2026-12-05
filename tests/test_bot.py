@@ -11,15 +11,22 @@ from bot import indicators as ind
 from bot import strategies as S
 from unittest import mock
 
-from bot.broker import BitgetBroker, BitgetError, PaperBroker
+from bot.broker import BitgetBroker, BitgetError, BitgetUncertainOrderError, PaperBroker, Pos
 from bot.data import Candles, synthetic
 from bot.engine import Costs, Risk, Signals, compute_metrics, run
 from bot.scanner import Filters, portfolio_curve, rank, select
-from bot.trader import Limits, State, cycle
+from bot.trader import Decision, Limits, State, cycle
 from bot.walkforward import AUTO, fold_bounds, walk_forward
 
 ZERO = Costs(fee_rate=0.0, slippage_rate=0.0)
 NaN = float("nan")
+
+
+def align_4h(c):
+    step = 4 * 3_600_000
+    offset = (-c.ts[0]) % step
+    c.ts = [t + offset for t in c.ts]
+    return c
 
 
 def candles_from_close(close):
@@ -225,44 +232,102 @@ class PortfolioCurveTests(unittest.TestCase):
 
 
 class TraderTests(unittest.TestCase):
-    def test_paper_cycle_opens_with_stop_and_respects_lock(self):
-        up = synthetic(1200, seed=5, drift=0.003, vol=0.01)
-        pf = {"granularity": "4H", "risk": {"risk_pct": 0.01, "max_leverage": 2.0},
-              "sleeves": [{"symbol": "AAA", "strategy": "tsmom", "params": S.get("tsmom").default()}]}
+    def _portfolio(self):
+        return {"granularity": "4H", "risk": {"risk_pct": 0.01, "max_leverage": 2.0},
+                "sleeves": [{"symbol": "AAA", "strategy": "tsmom", "params": S.get("tsmom").default()}]}
+
+    def test_cycle_uses_latest_closed_signal_and_live_quote_not_old_bar_open(self):
+        up = align_4h(synthetic(1200, seed=5, drift=0.003, vol=0.01))
+        quote = up.close[999] * 1.002
+        now = up.ts[1000] + 120_000
         with tempfile.TemporaryDirectory() as d:
             broker = PaperBroker(os.path.join(d, "acct.json"), 10_000, ZERO)
             state = State(os.path.join(d, "state.json"))
-            ev = cycle(pf, broker, state, Limits(), fetch=lambda s, g, n: up.slice(0, 1000))
+            ev = cycle(self._portfolio(), broker, state, Limits(),
+                       fetch=lambda s, g, n: up.slice(0, 1000),
+                       fetch_prices=lambda syms: {"AAA": quote}, now_ms=now)
             pos = broker.position("AAA")
             self.assertIsNotNone(pos, ev)
             self.assertEqual(pos.side, 1)
-            self.assertAlmostEqual(pos.entry, up.open[999], places=8)  # signal at 998, fill at next open 999
-            self.assertEqual(state.s["opened_bar"]["AAA"], up.ts[999])
+            self.assertAlmostEqual(pos.entry, quote, places=8)
+            self.assertEqual(state.s["opened_bar"]["AAA"], up.ts[1000])
             self.assertLess(pos.stop, pos.entry)
-            # crash through the stop on the next bar -> paper stop fires, side locked, no re-entry
-            crash = up.slice(0, 1001)
-            crash.low[1000] = pos.stop * 0.5
-            crash.open[1000] = crash.close[1000] = pos.stop * 0.9
-            ev = cycle(pf, broker, state, Limits(), fetch=lambda s, g, n: crash)
-            self.assertIsNone(broker.position("AAA"), ev)
-            self.assertEqual(state.s["locks"]["AAA"], 1)
-            self.assertLess(broker.equity(), 10_000)
 
-
-    def test_entry_candle_is_checked_against_initial_stop(self):
-        up = synthetic(1200, seed=5, drift=0.003, vol=0.01)
-        entry_data = up.slice(0, 1000)
-        entry_data.low[-1] = 0.01
-        pf = {"granularity": "4H", "risk": {"risk_pct": 0.01, "max_leverage": 2.0},
-              "sleeves": [{"symbol": "AAA", "strategy": "tsmom", "params": S.get("tsmom").default()}]}
+    def test_cycle_is_idempotent_for_same_signal_candle(self):
+        up = align_4h(synthetic(1200, seed=5, drift=0.003, vol=0.01))
+        quote = up.close[999] * 1.002
+        now = up.ts[1000] + 120_000
         with tempfile.TemporaryDirectory() as d:
             broker = PaperBroker(os.path.join(d, "acct.json"), 10_000, ZERO)
             state = State(os.path.join(d, "state.json"))
-            cycle(pf, broker, state, Limits(), fetch=lambda s, g, n: entry_data)
+            fetch = lambda s, g, n: up.slice(0, 1000)
+            prices = lambda syms: {"AAA": quote}
+            cycle(self._portfolio(), broker, state, Limits(), fetch=fetch, fetch_prices=prices, now_ms=now)
+            history_len = len(broker.s["history"])
+            events = cycle(self._portfolio(), broker, state, Limits(), fetch=fetch, fetch_prices=prices, now_ms=now)
+            self.assertEqual(len(broker.s["history"]), history_len)
+            self.assertFalse(any("OPEN" in e for e in events))
+
+    def test_entry_candle_is_checked_after_it_closes(self):
+        up = align_4h(synthetic(1200, seed=5, drift=0.003, vol=0.01))
+        first = up.slice(0, 1000)
+        now = up.ts[1000] + 120_000
+        with tempfile.TemporaryDirectory() as d:
+            broker = PaperBroker(os.path.join(d, "acct.json"), 10_000, ZERO)
+            state = State(os.path.join(d, "state.json"))
+            cycle(self._portfolio(), broker, state, Limits(),
+                  fetch=lambda s, g, n: first,
+                  fetch_prices=lambda syms: {"AAA": up.close[999]}, now_ms=now)
+            pos = broker.position("AAA")
+            self.assertIsNotNone(pos)
+
+            # The entry candle is only available as a complete OHLC bar on the next cycle.
+            completed_entry = up.slice(0, 1001)
+            completed_entry.low[-1] = pos.stop * 0.5
+            completed_entry.open[-1] = completed_entry.close[-1] = pos.stop * 0.9
+            events = cycle(self._portfolio(), broker, state, Limits(),
+                           fetch=lambda s, g, n: completed_entry,
+                           fetch_prices=lambda syms: {"AAA": up.close[1000]},
+                           now_ms=up.ts[1001] + 120_000)
+            self.assertIsNone(broker.position("AAA"), events)
+            self.assertEqual(state.s["locks"]["AAA"], 1)
+            self.assertLess(broker.equity(), 10_000)
+
+    def test_replays_missed_bars_before_tightening_trailing_stop(self):
+        c = candles_from_close([100.0] * 5)
+        step = 4 * 3_600_000
+        offset = (-c.ts[0]) % step
+        c.ts = [t + offset for t in c.ts]
+        c.low[-1] = 92.0  # below the new 95 stop, but above the old 90 stop
+        with tempfile.TemporaryDirectory() as d:
+            broker = PaperBroker(os.path.join(d, "acct.json"), 10_000, ZERO)
+            broker.open("AAA", 1, 1.0, 100.0, 90.0, c.ts[0] - 1)
+            state = State(os.path.join(d, "state.json"))
+            state.s["held"]["AAA"] = 1
+            state.s["opened_bar"]["AAA"] = c.ts[0] - 1
+            state.s["stops"]["AAA"] = 90.0
+            state.s["last_bar"]["AAA"] = c.ts[-2]
+            decision = Decision("AAA", "stub", 1, 10.0, 5.0, 0, 0, 100.0, c.ts[-1])
+            with mock.patch("bot.trader.decide", return_value=decision):
+                cycle(self._portfolio(), broker, state, Limits(),
+                      fetch=lambda s, g, n: c,
+                      fetch_prices=lambda syms: {"AAA": 100.0},
+                      now_ms=c.ts[-1] + step + 120_000)
+            pos = broker.position("AAA")
+            self.assertIsNotNone(pos)
+            self.assertAlmostEqual(pos.stop, 95.0)
+
+    def test_cycle_skips_entry_when_quote_is_missing(self):
+        up = align_4h(synthetic(1200, seed=5, drift=0.003, vol=0.01))
+        with tempfile.TemporaryDirectory() as d:
+            broker = PaperBroker(os.path.join(d, "acct.json"), 10_000, ZERO)
+            state = State(os.path.join(d, "state.json"))
+            events = cycle(self._portfolio(), broker, state, Limits(),
+                           fetch=lambda s, g, n: up.slice(0, 1000),
+                           fetch_prices=lambda syms: {},
+                           now_ms=up.ts[1000] + 120_000)
             self.assertIsNone(broker.position("AAA"))
-            closes = [x for x in broker.s["history"] if x["action"] == "close"]
-            self.assertEqual(len(closes), 1)
-            self.assertEqual(closes[0]["reason"], "stop")
+            self.assertTrue(any("ticker unavailable" in e for e in events))
 
 
 class BitgetBrokerTests(unittest.TestCase):
@@ -302,6 +367,189 @@ class BitgetBrokerTests(unittest.TestCase):
         expect = base64.b64encode(hmac.new(b"s3cret", (h["access-timestamp"] + "GET" + path).encode(),
                                            hashlib.sha256).digest()).decode()
         self.assertEqual(h["access-sign"], expect)
+
+
+    def test_accepted_entry_without_visible_position_requires_manual_reconciliation(self):
+        with mock.patch.dict(os.environ, self.ENV, clear=True):
+            b = BitgetBroker(demo=True)
+        b._price = lambda symbol, price: f"{price:.2f}"
+        with mock.patch.object(b, "_request", return_value={"orderId": "entry-1"}), \
+                mock.patch.object(b, "position", return_value=None), \
+                mock.patch("bot.broker.time.sleep"):
+            with self.assertRaises(BitgetUncertainOrderError) as ctx:
+                b.open("BTCUSDT", 1, 0.01, 60000, 59000)
+        self.assertEqual(ctx.exception.symbol, "BTCUSDT")
+        self.assertTrue(ctx.exception.client_oid.startswith("nb-"))
+
+    def test_ambiguous_close_transport_failure_requires_manual_reconciliation(self):
+        position = Pos(1, 0.01, 60000, 59000)
+        with mock.patch.dict(os.environ, self.ENV, clear=True):
+            b = BitgetBroker(demo=True)
+        with mock.patch.object(b, "position", return_value=position), \
+                mock.patch.object(b, "_request", side_effect=TimeoutError("read timed out")):
+            with self.assertRaises(BitgetUncertainOrderError) as ctx:
+                b.close("BTCUSDT", 60000, "signal")
+        self.assertEqual(ctx.exception.symbol, "BTCUSDT")
+        self.assertTrue(ctx.exception.client_oid.startswith("nb-"))
+
+    def test_server_error_during_entry_submission_is_ambiguous(self):
+        with mock.patch.dict(os.environ, self.ENV, clear=True):
+            b = BitgetBroker(demo=True)
+        b._price = lambda symbol, price: f"{price:.2f}"
+        with mock.patch.object(b, "_request", side_effect=BitgetError("HTTP 502 Bad Gateway")):
+            with self.assertRaises(BitgetUncertainOrderError):
+                b.open("BTCUSDT", 1, 0.01, 60000, 59000)
+
+    def test_ambiguous_entry_transport_failure_requires_manual_reconciliation(self):
+        with mock.patch.dict(os.environ, self.ENV, clear=True):
+            b = BitgetBroker(demo=True)
+        b._price = lambda symbol, price: f"{price:.2f}"
+        with mock.patch.object(b, "_request", side_effect=TimeoutError("read timed out")):
+            with self.assertRaises(BitgetUncertainOrderError):
+                b.open("BTCUSDT", 1, 0.01, 60000, 59000)
+
+    def test_prepare_failure_is_fatal(self):
+        with mock.patch.dict(os.environ, self.ENV, clear=True):
+            b = BitgetBroker(demo=True)
+        with mock.patch.object(b, "_request", side_effect=BitgetError("leverage rejected")):
+            with self.assertRaises(BitgetError):
+                b.prepare("BTCUSDT", 2)
+
+    def test_close_keeps_exchange_stop_when_reduce_only_close_is_not_confirmed(self):
+        position_row = {"symbol": "BTCUSDT", "total": "0.01", "holdSide": "long",
+                        "openPriceAvg": "60000", "stopLoss": "59000"}
+        with mock.patch.dict(os.environ, self.ENV, clear=True):
+            b = BitgetBroker(demo=True)
+        calls = []
+        def request(method, path, params=None, body=None):
+            calls.append((method, path, body))
+            if method == "GET" and path.endswith("all-position"):
+                return [position_row]
+            if method == "POST" and path.endswith("place-order"):
+                return {"orderId": "close-1"}
+            raise AssertionError(f"unexpected request: {method} {path}")
+        with mock.patch.object(b, "_request", side_effect=request), mock.patch("bot.broker.time.sleep"):
+            with self.assertRaises(BitgetError):
+                b.close("BTCUSDT", 60000, "test")
+        paths = [p for _, p, _ in calls]
+        self.assertIn("/api/v2/mix/order/place-order", paths)
+        self.assertNotIn("/api/v2/mix/order/cancel-plan-order", paths)
+
+    def test_set_stop_requires_confirmed_exchange_protection_when_no_stop_exists(self):
+        with mock.patch.dict(os.environ, self.ENV, clear=True):
+            b = BitgetBroker(demo=True)
+        b._positions = {"BTCUSDT": Pos(1, 0.01, 60000, None)}
+        b._price = lambda symbol, price: f"{price:.2f}"
+        calls = []
+        def request(method, path, params=None, body=None):
+            calls.append((method, path, body))
+            if method == "POST" and path.endswith("place-tpsl-order"):
+                return {"orderId": "stop-2"}
+            if method == "GET" and path.endswith("orders-plan-pending"):
+                return {"entrustedList": []}
+            raise AssertionError(f"unexpected request: {method} {path}")
+        with mock.patch.object(b, "_request", side_effect=request), mock.patch("bot.broker.time.sleep"):
+            with self.assertRaises(BitgetUncertainOrderError) as ctx:
+                b.set_stop("BTCUSDT", 59000)
+        self.assertEqual(ctx.exception.symbol, "BTCUSDT")
+        placed = next(body for _, path, body in calls if path.endswith("place-tpsl-order"))
+        self.assertTrue(placed["clientOid"].startswith("nb-"))
+        self.assertEqual(placed["planType"], "pos_loss")
+
+    def test_set_stop_amends_live_stop_without_cancel_gap(self):
+        with mock.patch.dict(os.environ, self.ENV, clear=True):
+            b = BitgetBroker(demo=True)
+        b._positions = {"BTCUSDT": Pos(1, 0.01, 60000, 59000)}
+        b._price = lambda symbol, price: f"{price:.2f}"
+        calls = []
+        def request(method, path, params=None, body=None):
+            calls.append((method, path, body))
+            if method == "GET" and path.endswith("orders-plan-pending"):
+                return {"entrustedList": [{"symbol": "BTCUSDT", "planType": "pos_loss",
+                                            "planStatus": "live", "orderId": "stop-1",
+                                            "triggerPrice": "59000"}]}
+            if method == "POST" and path.endswith("modify-tpsl-order"):
+                return {"orderId": "stop-1"}
+            raise AssertionError(f"unexpected request: {method} {path}")
+        with mock.patch.object(b, "_request", side_effect=request):
+            b.set_stop("BTCUSDT", 59500)
+        paths = [p for _, p, _ in calls]
+        self.assertIn("/api/v2/mix/order/modify-tpsl-order", paths)
+        self.assertNotIn("/api/v2/mix/order/cancel-plan-order", paths)
+        amended = next(body for _, p, body in calls if p.endswith("modify-tpsl-order"))
+        self.assertEqual(amended["orderId"], "stop-1")
+        self.assertEqual(amended["triggerPrice"], "59500.00")
+        self.assertEqual(amended["size"], "")
+
+    def test_live_preflight_passes_only_with_cross_one_way_and_empty_product(self):
+        with mock.patch.dict(os.environ, self.ENV, clear=True):
+            b = BitgetBroker(demo=False)
+        calls = []
+
+        def request(method, path, params=None, body=None):
+            calls.append((method, path, body))
+            if method != "GET":
+                raise AssertionError("live preflight must only issue GET requests")
+            if path.endswith("/account/account"):
+                return {"marginMode": "crossed", "posMode": "one_way_mode"}
+            if path.endswith("/all-position"):
+                return []
+            if path.endswith("/orders-pending") or path.endswith("/orders-plan-pending"):
+                return {"entrustedList": []}
+            raise AssertionError(f"unexpected endpoint {path}")
+
+        with mock.patch.object(b, "_request", side_effect=request):
+            b.assert_live_ready(["BTCUSDT", "ETHUSDT"])
+
+        self.assertTrue(calls)
+        self.assertTrue(all(method == "GET" for method, _, _ in calls))
+        self.assertEqual(len([1 for _, path, _ in calls if path.endswith("/account/account")]), 2)
+
+    def test_live_preflight_blocks_hedge_mode(self):
+        with mock.patch.dict(os.environ, self.ENV, clear=True):
+            b = BitgetBroker(demo=False)
+
+        def request(method, path, params=None, body=None):
+            if path.endswith("/account/account"):
+                return {"marginMode": "crossed", "posMode": "hedge_mode"}
+            raise AssertionError("must fail immediately after mode mismatch")
+
+        with mock.patch.object(b, "_request", side_effect=request):
+            with self.assertRaisesRegex(BitgetError, "one-way"):
+                b.assert_live_ready(["BTCUSDT"])
+
+    def test_live_preflight_blocks_any_product_position(self):
+        with mock.patch.dict(os.environ, self.ENV, clear=True):
+            b = BitgetBroker(demo=False)
+
+        def request(method, path, params=None, body=None):
+            if path.endswith("/account/account"):
+                return {"marginMode": "crossed", "posMode": "one_way_mode"}
+            if path.endswith("/all-position"):
+                return [{"symbol": "SOLUSDT", "total": "1", "holdSide": "long",
+                         "openPriceAvg": "100", "stopLoss": "90"}]
+            raise AssertionError(f"unexpected endpoint {path}")
+
+        with mock.patch.object(b, "_request", side_effect=request):
+            with self.assertRaisesRegex(BitgetError, "open USDT-Futures positions"):
+                b.assert_live_ready(["BTCUSDT"])
+
+    def test_live_preflight_blocks_pending_orders(self):
+        with mock.patch.dict(os.environ, self.ENV, clear=True):
+            b = BitgetBroker(demo=False)
+
+        def request(method, path, params=None, body=None):
+            if path.endswith("/account/account"):
+                return {"marginMode": "crossed", "posMode": "one_way_mode"}
+            if path.endswith("/all-position"):
+                return []
+            if path.endswith("/orders-pending"):
+                return {"entrustedList": [{"symbol": "SOLUSDT", "orderId": "not-printed"}]}
+            raise AssertionError(f"unexpected endpoint {path}")
+
+        with mock.patch.object(b, "_request", side_effect=request):
+            with self.assertRaisesRegex(BitgetError, "pending USDT-Futures orders"):
+                b.assert_live_ready(["BTCUSDT"])
 
 
 class DashboardTests(unittest.TestCase):
