@@ -229,6 +229,14 @@ class BitgetBroker(Broker):
                 return float(r.get("usdtEquity") or r.get("accountEquity") or 0)
         raise BitgetError(f"no {self.margin_coin} futures account")
 
+    def account_settings(self, symbol: str) -> dict:
+        """Read the futures account settings for a symbol; this method never changes them."""
+        data = self._request("GET", "/api/v2/mix/account/account", {
+            "symbol": symbol, "productType": self.product_type, "marginCoin": self.margin_coin})
+        if not isinstance(data, dict):
+            raise BitgetError(f"unexpected account settings response for {symbol}")
+        return data
+
     def _all_positions(self) -> Dict[str, Pos]:
         if self._positions is None:
             rows = self._request("GET", "/api/v2/mix/position/all-position",

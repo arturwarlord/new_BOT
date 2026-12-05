@@ -7,6 +7,8 @@ on:
     branches: [main]
     paths:
       - 'check_bitget_readonly.py'
+      - 'bot/broker.py'
+      - 'config/portfolio.json'
       - '.github/workflows/bitget-readonly-check.yml'
 
 permissions:
