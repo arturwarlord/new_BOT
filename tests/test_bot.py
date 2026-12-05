@@ -293,6 +293,30 @@ class TraderTests(unittest.TestCase):
             self.assertEqual(state.s["locks"]["AAA"], 1)
             self.assertLess(broker.equity(), 10_000)
 
+    def test_replays_missed_bars_before_tightening_trailing_stop(self):
+        c = candles_from_close([100.0] * 5)
+        step = 4 * 3_600_000
+        offset = (-c.ts[0]) % step
+        c.ts = [t + offset for t in c.ts]
+        c.low[-1] = 92.0  # below the new 95 stop, but above the old 90 stop
+        with tempfile.TemporaryDirectory() as d:
+            broker = PaperBroker(os.path.join(d, "acct.json"), 10_000, ZERO)
+            broker.open("AAA", 1, 1.0, 100.0, 90.0, c.ts[0] - 1)
+            state = State(os.path.join(d, "state.json"))
+            state.s["held"]["AAA"] = 1
+            state.s["opened_bar"]["AAA"] = c.ts[0] - 1
+            state.s["stops"]["AAA"] = 90.0
+            state.s["last_bar"]["AAA"] = c.ts[-2]
+            decision = Decision("AAA", "stub", 1, 10.0, 5.0, 0, 0, 100.0, c.ts[-1])
+            with mock.patch("bot.trader.decide", return_value=decision):
+                cycle(self._portfolio(), broker, state, Limits(),
+                      fetch=lambda s, g, n: c,
+                      fetch_prices=lambda syms: {"AAA": 100.0},
+                      now_ms=c.ts[-1] + step + 120_000)
+            pos = broker.position("AAA")
+            self.assertIsNotNone(pos)
+            self.assertAlmostEqual(pos.stop, 95.0)
+
     def test_cycle_skips_entry_when_quote_is_missing(self):
         up = align_4h(synthetic(1200, seed=5, drift=0.003, vol=0.01))
         with tempfile.TemporaryDirectory() as d:
