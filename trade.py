@@ -49,15 +49,7 @@ def main() -> int:
         log.error("live trading needs --i-understand-the-risk (start with --mode paper or --mode demo)")
         return 2
 
-    costs = Costs(**pf.get("costs", {}))
-    if a.mode == "paper":
-        broker = PaperBroker(a.paper_account, a.paper_equity, costs)
-    else:
-        broker = BitgetBroker(demo=(a.mode == "demo"))
-    state = State(a.state_file or f"state/trader_{a.mode}.json")
-
-    # A previous order may have been accepted even though its final state was not confirmed.
-    # Refuse to restart demo/live automation until a human reconciles that clientOid in Bitget.
+    # Check the persistent lock before constructing any exchange broker client.
     unresolved_path = f"state/unresolved_order_{a.mode}.json"
     if a.mode in ("demo", "live") and os.path.exists(unresolved_path):
         with open(unresolved_path, encoding="utf-8") as f:
@@ -68,6 +60,13 @@ def main() -> int:
             unresolved.get("symbol"), unresolved.get("client_oid"), unresolved_path
         )
         return 3
+
+    costs = Costs(**pf.get("costs", {}))
+    if a.mode == "paper":
+        broker = PaperBroker(a.paper_account, a.paper_equity, costs)
+    else:
+        broker = BitgetBroker(demo=(a.mode == "demo"))
+    state = State(a.state_file or f"state/trader_{a.mode}.json")
     pl = pf.get("limits", {})
     limits = Limits(a.max_total_leverage or pl.get("max_total_leverage", 3.0),
                     a.max_daily_loss or pl.get("max_daily_loss", 0.05))
