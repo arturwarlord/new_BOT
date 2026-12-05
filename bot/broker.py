@@ -420,8 +420,34 @@ class BitgetBroker(Broker):
                     "orderIdList": duplicate_ids, "symbol": symbol, "productType": self.product_type,
                     "marginCoin": self.margin_coin, "planType": "pos_loss"})
         else:
-            self._request("POST", "/api/v2/mix/order/place-tpsl-order", body={
-                "symbol": symbol, "productType": self.product_type, "marginCoin": self.margin_coin,
-                "planType": "pos_loss", "triggerPrice": self._price(symbol, stop), "triggerType": "mark_price",
-                "holdSide": "buy" if p.side == 1 else "sell"})
+            stop_client_oid = f"nb-{uuid.uuid4().hex[:24]}"
+            try:
+                self._request("POST", "/api/v2/mix/order/place-tpsl-order", body={
+                    "symbol": symbol, "productType": self.product_type, "marginCoin": self.margin_coin,
+                    "planType": "pos_loss", "triggerPrice": self._price(symbol, stop), "triggerType": "mark_price",
+                    "holdSide": "buy" if p.side == 1 else "sell", "clientOid": stop_client_oid})
+                confirmed = []
+                for attempt in range(4):
+                    confirmed = self._pending_position_stops(symbol)
+                    if any(r.get("clientOid") == stop_client_oid for r in confirmed):
+                        break
+                    if confirmed:
+                        # The exchange may normalize or replace the custom ID; a live stop confirms protection.
+                        break
+                    if attempt < 3:
+                        time.sleep(0.25)
+                if not confirmed:
+                    raise BitgetUncertainOrderError(
+                        symbol, stop_client_oid,
+                        f"{symbol}: position stop placement was accepted but no live stop is visible "
+                        f"(clientOid={stop_client_oid}); reconcile before restart"
+                    )
+            except BitgetUncertainOrderError:
+                raise
+            except Exception as exc:
+                raise BitgetUncertainOrderError(
+                    symbol, stop_client_oid,
+                    f"{symbol}: position stop could not be confirmed (clientOid={stop_client_oid}); "
+                    "reconcile the position and stop before restart"
+                ) from exc
         self._positions = None
