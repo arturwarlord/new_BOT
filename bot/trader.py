@@ -115,7 +115,14 @@ def cycle(pf: dict, broker: Broker, state: State, limits: Limits = Limits(),
         prices = fetch_prices(symbols)
     prices = {str(k): float(v) for k, v in prices.items() if v is not None and float(v) > 0}
 
-    # Update trailing protection from the latest completed signal candle.
+    # First replay only the protection that was active during any missed, closed bars.
+    # Updating a trailing stop before this replay would apply a future stop to past candles.
+    for sym, c in candles.items():
+        ev = broker.sync(sym, c)
+        if ev:
+            events.append(ev)
+
+    # After reconciliation, tighten stops from the newest completed signal candle.
     for sl in pf["sleeves"]:
         sym = sl["symbol"]
         d = decisions.get(sym)
@@ -128,12 +135,6 @@ def cycle(pf: dict, broker: Broker, state: State, limits: Limits = Limits(),
                 broker.set_stop(sym, ns)
                 s["stops"][sym] = ns
                 events.append(f"{sym}: trail stop -> {ns:g}")
-
-    # Reconcile stops/external closes using only fully closed OHLC bars.
-    for sym, c in candles.items():
-        ev = broker.sync(sym, c)
-        if ev:
-            events.append(ev)
 
     equity = broker.equity()
     if s["day"] != today:
