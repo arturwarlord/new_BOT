@@ -15,7 +15,7 @@ from bot.broker import BitgetBroker, BitgetError, PaperBroker, Pos
 from bot.data import Candles, synthetic
 from bot.engine import Costs, Risk, Signals, compute_metrics, run
 from bot.scanner import Filters, portfolio_curve, rank, select
-from bot.trader import Limits, State, cycle
+from bot.trader import Decision, Limits, State, cycle
 from bot.walkforward import AUTO, fold_bounds, walk_forward
 
 ZERO = Costs(fee_rate=0.0, slippage_rate=0.0)
