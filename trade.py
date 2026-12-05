@@ -7,7 +7,7 @@ import sys
 import time
 
 from bot import data as D
-from bot.broker import BitgetBroker, PaperBroker
+from bot.broker import BitgetBroker, BitgetUncertainOrderError, PaperBroker
 from bot.engine import Costs
 from bot.trader import Limits, State, cycle, describe, load_portfolio, report
 
@@ -55,6 +55,19 @@ def main() -> int:
     else:
         broker = BitgetBroker(demo=(a.mode == "demo"))
     state = State(a.state_file or f"state/trader_{a.mode}.json")
+
+    # A previous order may have been accepted even though its final state was not confirmed.
+    # Refuse to restart demo/live automation until a human reconciles that clientOid in Bitget.
+    unresolved_path = f"state/unresolved_order_{a.mode}.json"
+    if a.mode in ("demo", "live") and os.path.exists(unresolved_path):
+        with open(unresolved_path, encoding="utf-8") as f:
+            unresolved = json.load(f)
+        log.critical(
+            "TRADING BLOCKED: unresolved exchange order for %s (clientOid=%s). "
+            "Reconcile it in Bitget, then remove %s manually.",
+            unresolved.get("symbol"), unresolved.get("client_oid"), unresolved_path
+        )
+        return 3
     pl = pf.get("limits", {})
     limits = Limits(a.max_total_leverage or pl.get("max_total_leverage", 3.0),
                     a.max_daily_loss or pl.get("max_daily_loss", 0.05))
@@ -68,6 +81,20 @@ def main() -> int:
             events = cycle(pf, broker, state, limits)
             report(events, broker)
             log.info("equity %.2f", broker.equity())
+        except BitgetUncertainOrderError as e:
+            os.makedirs("state", exist_ok=True)
+            tmp = unresolved_path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump({
+                    "created_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                    "symbol": e.symbol,
+                    "client_oid": e.client_oid,
+                    "message": str(e),
+                    "mode": a.mode,
+                }, f, indent=2)
+            os.replace(tmp, unresolved_path)
+            log.critical("TRADING HALTED: %s. Reconcile this order in Bitget before restart.", e)
+            return 3
         except Exception as e:
             log.exception("cycle failed: %s", e)
             if not a.loop:
