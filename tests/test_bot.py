@@ -11,7 +11,7 @@ from bot import indicators as ind
 from bot import strategies as S
 from unittest import mock
 
-from bot.broker import BitgetBroker, BitgetError, PaperBroker, Pos
+from bot.broker import BitgetBroker, BitgetError, BitgetUncertainOrderError, PaperBroker, Pos
 from bot.data import Candles, synthetic
 from bot.engine import Costs, Risk, Signals, compute_metrics, run
 from bot.scanner import Filters, portfolio_curve, rank, select
@@ -368,6 +368,26 @@ class BitgetBrokerTests(unittest.TestCase):
                                            hashlib.sha256).digest()).decode()
         self.assertEqual(h["access-sign"], expect)
 
+
+    def test_accepted_entry_without_visible_position_requires_manual_reconciliation(self):
+        with mock.patch.dict(os.environ, self.ENV, clear=True):
+            b = BitgetBroker(demo=True)
+        b._price = lambda symbol, price: f"{price:.2f}"
+        with mock.patch.object(b, "_request", return_value={"orderId": "entry-1"}), \
+                mock.patch.object(b, "position", return_value=None), \
+                mock.patch("bot.broker.time.sleep"):
+            with self.assertRaises(BitgetUncertainOrderError) as ctx:
+                b.open("BTCUSDT", 1, 0.01, 60000, 59000)
+        self.assertEqual(ctx.exception.symbol, "BTCUSDT")
+        self.assertTrue(ctx.exception.client_oid.startswith("nb-"))
+
+    def test_ambiguous_entry_transport_failure_requires_manual_reconciliation(self):
+        with mock.patch.dict(os.environ, self.ENV, clear=True):
+            b = BitgetBroker(demo=True)
+        b._price = lambda symbol, price: f"{price:.2f}"
+        with mock.patch.object(b, "_request", side_effect=TimeoutError("read timed out")):
+            with self.assertRaises(BitgetUncertainOrderError):
+                b.open("BTCUSDT", 1, 0.01, 60000, 59000)
 
     def test_prepare_failure_is_fatal(self):
         with mock.patch.dict(os.environ, self.ENV, clear=True):
