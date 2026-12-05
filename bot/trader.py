@@ -5,6 +5,7 @@ import datetime as dt
 import json
 import logging
 import os
+import time
 from dataclasses import dataclass
 from typing import List, Optional
 
@@ -71,32 +72,57 @@ def decide(sleeve: dict, c) -> Decision:
                     sig.entry_event[i] if sig.entry_event is not None else 0, c.close[i], c.ts[i])
 
 
-def cycle(pf: dict, broker: Broker, state: State, limits: Limits = Limits(), fetch=D.fetch_bitget) -> List[str]:
-    """Use the penultimate candle for signals and the latest candle's open for execution.
+def cycle(pf: dict, broker: Broker, state: State, limits: Limits = Limits(),
+          fetch=D.fetch_bitget, fetch_prices=None, now_ms: Optional[int] = None) -> List[str]:
+    """Trade the latest fully closed signal candle at the current market price.
 
-    The latest candle is already closed when Actions runs. Its open is the first executable
-    price after the previous candle's signal. Existing stops are updated from that previous
-    close before the latest candle is replayed for intrabar stop hits.
+    fetch_bitget deliberately returns CLOSED candles only. The previous implementation
+    treated that last closed candle as an untraded execution candle and filled at its open,
+    even though the scheduled job ran hours later. That was a historical price, not an
+    executable live price. We now signal on the newest closed candle and size/execute using
+    a fresh ticker quote from the current candle.
     """
     gran, risk, s = pf.get("granularity", "4H"), pf["risk"], state.s
+    now_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
+    today = dt.datetime.fromtimestamp(now_ms / 1000, dt.timezone.utc).strftime("%Y-%m-%d")
+    step = D.GRANULARITY_MS[gran]
+    execution_ts = now_ms - (now_ms % step)
     events: List[str] = []
-    today = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
     candles, decisions = {}, {}
+    symbols = [sl["symbol"] for sl in pf["sleeves"]]
 
-    # Load data and prepare decisions from the last completed signal candle.
+    # Load closed candles and calculate signals on the most recent completed bar.
     for sl in pf["sleeves"]:
         sym = sl["symbol"]
         c = fetch(sym, gran, limits.history_days)
         candles[sym] = c
-        if len(c) < 2:
-            events.append(f"{sym}: waiting for a second candle to execute signals at next open")
+        if not c:
+            events.append(f"{sym}: no closed candles; no trading action")
             continue
-        decisions[sym] = decide(sl, c.slice(0, len(c) - 1))
+        if fetch is D.fetch_bitget and not D.candles_are_recent(c, gran, now_ms):
+            raise RuntimeError(f"{sym}: market candles are stale; refusing to place or close discretionary orders")
+        if len(c) < 2:
+            events.append(f"{sym}: insufficient closed candles; no trading action")
+            continue
+        decisions[sym] = decide(sl, c)
 
-    # Preserve equity at the signal close for sizing; the execution candle may gap.
-    signal_equity = broker.equity()
+    # Fetch all current quotes in one public request. A market order must never be sized
+    # or logged against the open of a candle that closed hours ago.
+    if fetch_prices is None:
+        rows = D.fetch_tickers()
+        prices = {r["symbol"]: float(r.get("lastPr") or 0) for r in rows if r.get("symbol")}
+    else:
+        prices = fetch_prices(symbols)
+    prices = {str(k): float(v) for k, v in prices.items() if v is not None and float(v) > 0}
 
-    # A trailing stop calculated at the signal candle close must protect the following candle.
+    # First replay only the protection that was active during any missed, closed bars.
+    # Updating a trailing stop before this replay would apply a future stop to past candles.
+    for sym, c in candles.items():
+        ev = broker.sync(sym, c)
+        if ev:
+            events.append(ev)
+
+    # After reconciliation, tighten stops from the newest completed signal candle.
     for sl in pf["sleeves"]:
         sym = sl["symbol"]
         d = decisions.get(sym)
@@ -110,12 +136,6 @@ def cycle(pf: dict, broker: Broker, state: State, limits: Limits = Limits(), fet
                 s["stops"][sym] = ns
                 events.append(f"{sym}: trail stop -> {ns:g}")
 
-    # Replay the newly completed execution candle against stops before signal exits/entries.
-    for sym, c in candles.items():
-        ev = broker.sync(sym, c)
-        if ev:
-            events.append(ev)
-
     equity = broker.equity()
     if s["day"] != today:
         s["day"], s["day_start_equity"] = today, equity
@@ -127,25 +147,33 @@ def cycle(pf: dict, broker: Broker, state: State, limits: Limits = Limits(), fet
         for sl in pf["sleeves"]:
             sym = sl["symbol"]
             if broker.position(sym):
-                broker.close(sym, candles[sym].close[-1], "daily loss limit")
+                broker.close(sym, prices.get(sym, candles[sym].close[-1]), "daily loss limit")
         s["halted_day"] = today
         events.append(f"DAILY LOSS LIMIT: equity {equity:.2f} < {s['day_start_equity']:.2f} - "
                       f"{limits.max_daily_loss:.0%}; all positions closed, paused until tomorrow (UTC)")
         state.save()
         return events
 
-    def notional_open() -> float:
-        return sum((p.qty * candles[sl["symbol"]].open[-1])
-                   for sl in pf["sleeves"] if (p := broker.position(sl["symbol"])) is not None)
+    # Use post-sync equity so a stop executed since the prior cycle is reflected in sizing.
+    sizing_equity = broker.equity()
 
-    # Equity for sizing is the equity at the signal close, before the execution candle's move.
-    sizing_equity = signal_equity
+    def notional_open() -> float:
+        total = 0.0
+        for sl in pf["sleeves"]:
+            p = broker.position(sl["symbol"])
+            if p is not None:
+                total += p.qty * prices.get(sl["symbol"], p.entry)
+        return total
+
     for sl in pf["sleeves"]:
         sym = sl["symbol"]
         c, d = candles[sym], decisions.get(sym)
         if d is None:
             continue
-        execution_price, execution_ts = c.open[-1], c.ts[-1]
+        if sym not in prices:
+            events.append(f"{sym}: current ticker unavailable; skipping discretionary order")
+            continue
+        execution_price = prices[sym]
         pos = broker.position(sym)
         lock, held = s["locks"].get(sym, 0), s["held"].get(sym, 0)
         new_bar = s["last_bar"].get(sym) != d.last_ts
@@ -171,7 +199,9 @@ def cycle(pf: dict, broker: Broker, state: State, limits: Limits = Limits(), fet
             continue
         if pos is not None and pos.side != target:
             broker.close(sym, execution_price, "signal")
-            events.append(f"{sym}: CLOSE {'long' if pos.side == 1 else 'short'} @open {execution_price:g} ({sl['strategy']})")
+            if broker.position(sym) is not None:
+                raise RuntimeError(f"{sym}: close was not confirmed; refusing to open/reverse")
+            events.append(f"{sym}: CLOSE {'long' if pos.side == 1 else 'short'} @market {execution_price:g} ({sl['strategy']})")
             s["held"][sym] = 0
             pos = None
 
@@ -188,23 +218,20 @@ def cycle(pf: dict, broker: Broker, state: State, limits: Limits = Limits(), fet
                     events.append(f"{sym}: wanted {'long' if target == 1 else 'short'} but size is below minimum / leverage cap")
                 else:
                     stop = execution_price - target * d.stop_dist
-                    broker.prepare(sym, int(risk["max_leverage"]) + 1)
-                    broker.open(sym, target, qty, execution_price, stop, execution_ts)
-                    # The execution candle is already closed when this scheduled job runs.
-                    # Replay it now with the initial stop, before any later trailing update.
-                    entry_stop_event = broker.sync(sym, c)
-                    if entry_stop_event:
-                        events.append(entry_stop_event)
-                    s["held"][sym] = target
+                    broker.prepare(sym, int(risk["max_leverage"]))
+                    opened = broker.open(sym, target, qty, execution_price, stop, execution_ts)
+                    actual = broker.position(sym)
+                    if opened is None or actual is None or actual.side != target:
+                        raise RuntimeError(f"{sym}: entry was not confirmed by broker; refusing to assume a position exists")
+                    s["held"][sym] = actual.side
                     s["opened_bar"][sym] = execution_ts
                     s["stops"][sym] = stop
-                    events.append(f"{sym}: OPEN {'LONG' if target == 1 else 'SHORT'} {qty:g} @next-open {execution_price:g} "
+                    events.append(f"{sym}: OPEN {'LONG' if target == 1 else 'SHORT'} {actual.qty:g} @market {execution_price:g} "
                                   f"stop {stop:g} ({sl['strategy']} {json.dumps(sl['params'])})")
         s["last_bar"][sym] = d.last_ts
 
     state.save()
     return events
-
 
 def describe(pf: dict, fetch=D.fetch_bitget, history_days: int = 150) -> List[dict]:
     """Read-only view of the latest fully closed candle's signals."""
