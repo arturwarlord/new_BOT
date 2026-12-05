@@ -347,12 +347,18 @@ class BitgetBroker(Broker):
             primary, current = (max(parsed, key=lambda x: x[1]) if p.side == 1
                                 else min(parsed, key=lambda x: x[1]))
             effective = max(stop, current) if p.side == 1 else min(stop, current)
+            order_ref = ({"orderId": primary["orderId"]} if primary.get("orderId")
+                         else {"clientOid": primary["clientOid"]})
             self._request("POST", "/api/v2/mix/order/modify-tpsl-order", body={
                 "symbol": symbol, "productType": self.product_type, "marginCoin": self.margin_coin,
-                "orderId": primary["orderId"], "size": "", "triggerPrice": self._price(symbol, effective),
+                **order_ref, "size": "", "triggerPrice": self._price(symbol, effective),
                 "triggerType": "mark_price", "executePrice": "0"})
-            duplicate_ids = [{"orderId": r["orderId"]} for r, _ in parsed
-                             if r.get("orderId") and r["orderId"] != primary.get("orderId")]
+            primary_id = primary.get("orderId")
+            duplicate_ids = [
+                ({"orderId": r["orderId"]} if r.get("orderId") else {"clientOid": r["clientOid"]})
+                for r, _ in parsed if r is not primary
+                and (r.get("orderId") or r.get("clientOid"))
+            ]
             if duplicate_ids:
                 self._request("POST", "/api/v2/mix/order/cancel-plan-order", body={
                     "orderIdList": duplicate_ids, "symbol": symbol, "productType": self.product_type,
