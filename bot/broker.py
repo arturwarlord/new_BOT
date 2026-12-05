@@ -339,25 +339,45 @@ class BitgetBroker(Broker):
         if p is None:
             return
         # Keep the protective stop active until the reduce-only close is confirmed flat.
-        self._request("POST", "/api/v2/mix/order/place-order", body={
-            "symbol": symbol, "productType": self.product_type, "marginMode": self.margin_mode,
-            "marginCoin": self.margin_coin, "size": str(p.qty), "side": "sell" if p.side == 1 else "buy",
-            "orderType": "market", "reduceOnly": "YES", "clientOid": f"nb-{uuid.uuid4().hex[:24]}"})
+        client_oid = f"nb-{uuid.uuid4().hex[:24]}"
+        try:
+            self._request("POST", "/api/v2/mix/order/place-order", body={
+                "symbol": symbol, "productType": self.product_type, "marginMode": self.margin_mode,
+                "marginCoin": self.margin_coin, "size": str(p.qty), "side": "sell" if p.side == 1 else "buy",
+                "orderType": "market", "reduceOnly": "YES", "clientOid": client_oid})
+        except BitgetError as exc:
+            if "HTTP 5" in str(exc):
+                raise BitgetUncertainOrderError(
+                    symbol, client_oid,
+                    f"{symbol}: close submission returned a server error (clientOid={client_oid}); "
+                    "reconcile the close and remaining position before restart"
+                ) from exc
+            raise
+        except Exception as exc:
+            raise BitgetUncertainOrderError(
+                symbol, client_oid,
+                f"{symbol}: close submission outcome is unknown (clientOid={client_oid}); "
+                "reconcile the close and remaining position before restart"
+            ) from exc
+
         for attempt in range(4):
             self._positions = None
             if self.position(symbol) is None:
                 try:
                     self._cancel_stops(symbol)
                 except BitgetError as exc:
-                    # The position is already flat. Report the cleanup failure but do not
-                    # pretend the close failed or risk resubmitting a market close.
-                    log.error("position is flat but stop cleanup failed for %s: %s", symbol, exc)
+                    raise BitgetUncertainOrderError(
+                        symbol, client_oid,
+                        f"{symbol}: position is flat but protective-stop cleanup failed; "
+                        f"clientOid={client_oid}. Verify no stale position stop remains before restart"
+                    ) from exc
                 return
             if attempt < 3:
                 time.sleep(0.25)
-        raise BitgetError(
-            f"{symbol}: reduce-only close was submitted but the position is still open; "
-            "the existing protective stop was deliberately left active"
+        raise BitgetUncertainOrderError(
+            symbol, client_oid,
+            f"{symbol}: reduce-only close was submitted but the position is still open "
+            f"(clientOid={client_oid}); the existing protective stop was deliberately left active"
         )
 
     def _cancel_stops(self, symbol):
