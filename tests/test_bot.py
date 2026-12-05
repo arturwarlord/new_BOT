@@ -381,6 +381,14 @@ class BitgetBrokerTests(unittest.TestCase):
         self.assertEqual(ctx.exception.symbol, "BTCUSDT")
         self.assertTrue(ctx.exception.client_oid.startswith("nb-"))
 
+    def test_server_error_during_entry_submission_is_ambiguous(self):
+        with mock.patch.dict(os.environ, self.ENV, clear=True):
+            b = BitgetBroker(demo=True)
+        b._price = lambda symbol, price: f"{price:.2f}"
+        with mock.patch.object(b, "_request", side_effect=BitgetError("HTTP 502 Bad Gateway")):
+            with self.assertRaises(BitgetUncertainOrderError):
+                b.open("BTCUSDT", 1, 0.01, 60000, 59000)
+
     def test_ambiguous_entry_transport_failure_requires_manual_reconciliation(self):
         with mock.patch.dict(os.environ, self.ENV, clear=True):
             b = BitgetBroker(demo=True)
