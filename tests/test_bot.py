@@ -435,6 +435,27 @@ class BitgetBrokerTests(unittest.TestCase):
         self.assertIn("/api/v2/mix/order/place-order", paths)
         self.assertNotIn("/api/v2/mix/order/cancel-plan-order", paths)
 
+    def test_set_stop_requires_confirmed_exchange_protection_when_no_stop_exists(self):
+        with mock.patch.dict(os.environ, self.ENV, clear=True):
+            b = BitgetBroker(demo=True)
+        b._positions = {"BTCUSDT": Pos(1, 0.01, 60000, None)}
+        b._price = lambda symbol, price: f"{price:.2f}"
+        calls = []
+        def request(method, path, params=None, body=None):
+            calls.append((method, path, body))
+            if method == "POST" and path.endswith("place-tpsl-order"):
+                return {"orderId": "stop-2"}
+            if method == "GET" and path.endswith("orders-plan-pending"):
+                return {"entrustedList": []}
+            raise AssertionError(f"unexpected request: {method} {path}")
+        with mock.patch.object(b, "_request", side_effect=request), mock.patch("bot.broker.time.sleep"):
+            with self.assertRaises(BitgetUncertainOrderError) as ctx:
+                b.set_stop("BTCUSDT", 59000)
+        self.assertEqual(ctx.exception.symbol, "BTCUSDT")
+        placed = next(body for _, path, body in calls if path.endswith("place-tpsl-order"))
+        self.assertTrue(placed["clientOid"].startswith("nb-"))
+        self.assertEqual(placed["planType"], "pos_loss")
+
     def test_set_stop_amends_live_stop_without_cancel_gap(self):
         with mock.patch.dict(os.environ, self.ENV, clear=True):
             b = BitgetBroker(demo=True)
