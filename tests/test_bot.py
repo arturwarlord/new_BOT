@@ -11,7 +11,7 @@ from bot import indicators as ind
 from bot import strategies as S
 from unittest import mock
 
-from bot.broker import BitgetBroker, BitgetError, PaperBroker
+from bot.broker import BitgetBroker, BitgetError, PaperBroker, Pos
 from bot.data import Candles, synthetic
 from bot.engine import Costs, Risk, Signals, compute_metrics, run
 from bot.scanner import Filters, portfolio_curve, rank, select
