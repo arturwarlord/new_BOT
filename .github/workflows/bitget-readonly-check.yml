@@ -2,6 +2,7 @@ name: Bitget read-only connection check
 
 on:
   workflow_dispatch:
+  # A main-branch change here can rerun the read-only credential check after secret rotation.
   push:
     branches: [main]
     paths:
