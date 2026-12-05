@@ -248,48 +248,118 @@ class BitgetBroker(Broker):
         return self._all_positions().get(symbol)
 
     def prepare(self, symbol, leverage):
-        try:
-            self._request("POST", "/api/v2/mix/account/set-leverage", body={
-                "symbol": symbol, "productType": self.product_type, "marginCoin": self.margin_coin,
-                "leverage": str(int(max(1, leverage)))})
-        except BitgetError as e:
-            log.warning("set-leverage %s: %s", symbol, e)
+        # Fail closed: never place an order if the exchange rejected the requested leverage.
+        self._request("POST", "/api/v2/mix/account/set-leverage", body={
+            "symbol": symbol, "productType": self.product_type, "marginCoin": self.margin_coin,
+            "leverage": str(int(max(1, leverage)))})
+
+    def _pending_position_stops(self, symbol):
+        data = self._request("GET", "/api/v2/mix/order/orders-plan-pending", {
+            "planType": "profit_loss", "productType": self.product_type,
+            "symbol": symbol, "limit": "100"})
+        rows = (data or {}).get("entrustedList", []) if isinstance(data, dict) else []
+        return [r for r in rows if r.get("symbol") == symbol
+                and r.get("planType") == "pos_loss" and r.get("planStatus") == "live"]
 
     def open(self, symbol, side, qty, price, stop, entry_ts=None):
-        self._request("POST", "/api/v2/mix/order/place-order", body={
+        if side not in (-1, 1) or qty <= 0 or price <= 0 or stop <= 0:
+            raise BitgetError(f"invalid entry parameters for {symbol}")
+        client_oid = f"nb-{uuid.uuid4().hex[:24]}"
+        result = self._request("POST", "/api/v2/mix/order/place-order", body={
             "symbol": symbol, "productType": self.product_type, "marginMode": self.margin_mode,
             "marginCoin": self.margin_coin, "size": str(qty), "side": "buy" if side == 1 else "sell",
-            "orderType": "market", "clientOid": f"nb-{uuid.uuid4().hex[:24]}",
+            "orderType": "market", "clientOid": client_oid,
             "presetStopLossPrice": self._price(symbol, stop)})
         self._positions = None
-        return self.position(symbol)
+        position = None
+        for attempt in range(4):
+            position = self.position(symbol)
+            if position is not None:
+                break
+            if attempt < 3:
+                time.sleep(0.25)
+                self._positions = None
+        if position is None:
+            order_id = (result or {}).get("orderId", "unknown")
+            raise BitgetError(
+                f"{symbol}: entry request accepted (orderId={order_id}, clientOid={client_oid}) "
+                "but the position is not yet visible; reconcile the exchange before retrying"
+            )
+
+        # A market entry is not considered complete until an exchange-side stop is visible.
+        stops = self._pending_position_stops(symbol)
+        if not stops and position.stop is None:
+            self.set_stop(symbol, stop)
+            stops = self._pending_position_stops(symbol)
+        if not stops and position.stop is None:
+            raise BitgetError(
+                f"{symbol}: position exists but no exchange-side stop is confirmed; "
+                "manual/demo reconciliation is required before further entries"
+            )
+        return position
 
     def close(self, symbol, price, reason=""):
         p = self.position(symbol)
         if p is None:
             return
-        self._cancel_stops(symbol)
+        # Keep the protective stop active until the reduce-only close is confirmed flat.
         self._request("POST", "/api/v2/mix/order/place-order", body={
             "symbol": symbol, "productType": self.product_type, "marginMode": self.margin_mode,
             "marginCoin": self.margin_coin, "size": str(p.qty), "side": "sell" if p.side == 1 else "buy",
             "orderType": "market", "reduceOnly": "YES", "clientOid": f"nb-{uuid.uuid4().hex[:24]}"})
-        self._positions = None
+        for attempt in range(4):
+            self._positions = None
+            if self.position(symbol) is None:
+                try:
+                    self._cancel_stops(symbol)
+                except BitgetError as exc:
+                    # The position is already flat. Report the cleanup failure but do not
+                    # pretend the close failed or risk resubmitting a market close.
+                    log.error("position is flat but stop cleanup failed for %s: %s", symbol, exc)
+                return
+            if attempt < 3:
+                time.sleep(0.25)
+        raise BitgetError(
+            f"{symbol}: reduce-only close was submitted but the position is still open; "
+            "the existing protective stop was deliberately left active"
+        )
 
     def _cancel_stops(self, symbol):
-        try:
-            self._request("POST", "/api/v2/mix/order/cancel-plan-order", body={
-                "symbol": symbol, "productType": self.product_type, "marginCoin": self.margin_coin,
-                "planType": "pos_loss"})
-        except BitgetError as e:
-            log.info("cancel pos_loss %s: %s", symbol, e)
+        result = self._request("POST", "/api/v2/mix/order/cancel-plan-order", body={
+            "symbol": symbol, "productType": self.product_type, "marginCoin": self.margin_coin,
+            "planType": "pos_loss"})
+        failures = (result or {}).get("failureList", []) if isinstance(result, dict) else []
+        if failures:
+            raise BitgetError(f"failed to cancel one or more {symbol} position stops: {failures}")
 
     def set_stop(self, symbol, stop):
         p = self.position(symbol)
         if p is None:
             return
-        self._cancel_stops(symbol)
-        self._request("POST", "/api/v2/mix/order/place-tpsl-order", body={
-            "symbol": symbol, "productType": self.product_type, "marginCoin": self.margin_coin,
-            "planType": "pos_loss", "triggerPrice": self._price(symbol, stop), "triggerType": "mark_price",
-            "holdSide": "buy" if p.side == 1 else "sell"})
+        if stop <= 0:
+            raise BitgetError(f"invalid stop price for {symbol}: {stop}")
+
+        # Amend an existing position stop in place. Never cancel the only live stop before
+        # the replacement is accepted; a failed amendment leaves the old stop on the book.
+        existing = self._pending_position_stops(symbol)
+        if existing:
+            parsed = [(r, float(r.get("triggerPrice") or 0)) for r in existing]
+            primary, current = (max(parsed, key=lambda x: x[1]) if p.side == 1
+                                else min(parsed, key=lambda x: x[1]))
+            effective = max(stop, current) if p.side == 1 else min(stop, current)
+            self._request("POST", "/api/v2/mix/order/modify-tpsl-order", body={
+                "symbol": symbol, "productType": self.product_type, "marginCoin": self.margin_coin,
+                "orderId": primary["orderId"], "size": "", "triggerPrice": self._price(symbol, effective),
+                "triggerType": "mark_price", "executePrice": "0"})
+            duplicate_ids = [{"orderId": r["orderId"]} for r, _ in parsed
+                             if r.get("orderId") and r["orderId"] != primary.get("orderId")]
+            if duplicate_ids:
+                self._request("POST", "/api/v2/mix/order/cancel-plan-order", body={
+                    "orderIdList": duplicate_ids, "symbol": symbol, "productType": self.product_type,
+                    "marginCoin": self.margin_coin, "planType": "pos_loss"})
+        else:
+            self._request("POST", "/api/v2/mix/order/place-tpsl-order", body={
+                "symbol": symbol, "productType": self.product_type, "marginCoin": self.margin_coin,
+                "planType": "pos_loss", "triggerPrice": self._price(symbol, stop), "triggerType": "mark_price",
+                "holdSide": "buy" if p.side == 1 else "sell"})
         self._positions = None
