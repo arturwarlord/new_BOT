@@ -2,6 +2,11 @@ name: Bitget read-only connection check
 
 on:
   workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'check_bitget_readonly.py'
+      - '.github/workflows/bitget-readonly-check.yml'
 
 permissions:
   contents: read
